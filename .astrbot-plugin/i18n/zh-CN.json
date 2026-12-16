@@ -21,6 +21,10 @@
       "description": "每日重置时间",
       "hint": "使用北京时间（Asia/Shanghai）。修改重置时间会保留本期已用次数，并在下一个设定时刻重置。需要表格化设置和用量查看，可前往左侧“拓展功能 → 更好的额度管理”。"
     },
+    "global_daily_limit": {
+      "description": "全局每日额度",
+      "hint": "所有私聊和群聊共用。0 表示不限额，正整数表示每日可用次数。全局额度不足时会拦截新的 LLM 请求。"
+    },
     "default_user_limit": {
       "description": "默认私聊每日配额",
       "hint": "-1 表示黑名单并阻止 LLM 请求；0 表示不限额；大于 0 表示每日一轮成功发送的 LLM 回复次数。"
@@ -167,6 +171,10 @@
         "exhausted_reply": {
           "description": "配额耗尽回复",
           "hint": "支持 {used} 和 {total}；不要使用其他格式表达式。"
+        },
+        "global_exhausted_reply": {
+          "description": "全局额度不足回复",
+          "hint": "支持 {used}（已用）、{total}（总额）、{reserved}（预留）和 {remaining}（可用）。"
         },
         "balance_deepseek": {
           "description": "DeepSeek 余额回复",

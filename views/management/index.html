@@ -231,6 +231,10 @@
         gap: 16px;
       }
 
+      .quota-field-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
       .field {
         display: grid;
         gap: 6px;
@@ -296,6 +300,34 @@
 
       .usage-table-wrap {
         padding: 8px;
+      }
+
+      .global-usage {
+        margin-bottom: 14px;
+        padding: 12px 14px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface-soft);
+      }
+
+      .global-usage-metrics {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px 16px;
+        margin: 8px 0 0;
+      }
+
+      .global-usage-metrics dt {
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .global-usage-metrics dd {
+        margin: 2px 0 0;
+        overflow-wrap: anywhere;
+        font-size: 17px;
+        font-weight: 620;
+        font-variant-numeric: tabular-nums;
       }
 
       .usage-controls {
@@ -755,6 +787,10 @@
           align-self: flex-start;
         }
 
+        .global-usage-metrics {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
         .usage-controls {
           align-items: flex-start;
           flex-direction: column;
@@ -792,10 +828,14 @@
           <div class="card-heading">
             <div>
               <h2>默认配额</h2>
-              <p class="hint">配额设为 -1 表示加入黑名单并禁止 LLM 请求；0 表示不限额；正整数表示每天可成功发送的 LLM 回复轮数，同一轮的工具和判断调用不重复扣次。修改重置时间会保留本期用量，并在下一个设定时刻重置。</p>
+              <p class="hint">所有私聊和群聊共用全局额度。额度设为 0 表示不限额，正整数表示每天可成功发送的 LLM 回复轮数。同一轮的工具和判断调用计入该回复轮次。会话额度设为 -1 时禁止该会话发起 LLM 请求。修改重置时间会保留本期用量，并在下一个设定时刻重置。</p>
             </div>
           </div>
-          <div class="field-grid">
+          <div class="field-grid quota-field-grid">
+            <div class="field">
+              <label for="global-daily-limit">全局每日额度（次）</label>
+              <input id="global-daily-limit" type="number" min="0" step="1" inputmode="numeric" value="0" />
+            </div>
             <div class="field">
               <label for="reset-time">每日重置时间（北京时间）</label>
               <input id="reset-time" type="time" value="00:00" />
@@ -868,6 +908,15 @@
               <p class="hint">按私聊或群聊查看当前周期用量；可按已用、总额或剩余排序。</p>
             </div>
             <button class="button" id="refresh-usage-card" type="button">刷新</button>
+          </div>
+          <div class="global-usage">
+            <h3 id="global-usage-heading">全局聊天额度</h3>
+            <dl class="global-usage-metrics" aria-labelledby="global-usage-heading">
+              <div><dt>总额</dt><dd id="global-usage-total">—</dd></div>
+              <div><dt>已用</dt><dd id="global-usage-used">—</dd></div>
+              <div><dt>预留</dt><dd id="global-usage-reserved">—</dd></div>
+              <div><dt>可用</dt><dd id="global-usage-remaining">—</dd></div>
+            </dl>
           </div>
           <div class="usage-controls">
             <div class="usage-tabs" role="tablist" aria-label="今日用量会话类型">
@@ -1120,6 +1169,7 @@
           ["group_quota_reply", "群聊有限额回复", "本群今日已用 {used} 次，总配额 {total} 次。", "支持 {used}（本群已用次数）和 {total}（本群配额）；不要使用其他格式表达式。"],
           ["group_unlimited_reply", "群聊不限额回复", "本群今日已用 {used} 次，群额度不限。", "支持 {used} 和 {total}；不要使用其他格式表达式。"],
           ["exhausted_reply", "配额耗尽回复", "今日配额已用尽，请在下次重置后再试。", "支持 {used} 和 {total}；不要使用其他格式表达式。"],
+          ["global_exhausted_reply", "全局额度不足回复", "今日全局聊天额度不足，当前可用 {remaining} 次。", "支持 {used}（已用）、{total}（总额）、{reserved}（预留）和 {remaining}（可用）。"],
           ["blacklist_reply", "黑名单回复", "当前会话已被禁止聊天，请联系管理员。", "支持 {used} 和 {total}；不要使用其他格式表达式。"],
         ];
         const balanceTextKeys = [
@@ -1484,6 +1534,7 @@
         function renderQuota() {
           syncMusicUserGroupOverrides();
           byId("reset-time").value = config.reset_time || "00:00";
+          byId("global-daily-limit").value = String(config.global_daily_limit ?? 0);
           byId("default-user-limit").value = config.default_user_limit == null ? "" : String(config.default_user_limit);
           byId("default-group-limit").value = config.default_group_limit == null ? "" : String(config.default_group_limit);
           renderUserGroups();
@@ -2541,6 +2592,11 @@
           try {
             const response = await bridge.apiGet("usage");
             const rows = response && Array.isArray(response.usage) ? response.usage : [];
+            const globalUsage = response?.global_usage ?? {};
+            byId("global-usage-total").textContent = formatQuotaTotal(globalUsage);
+            byId("global-usage-used").textContent = formatCount(globalUsage.used);
+            byId("global-usage-reserved").textContent = formatCount(globalUsage.reserved);
+            byId("global-usage-remaining").textContent = formatRemaining(globalUsage);
             renderUsage(rows);
             setStatus(usageStatus, "已更新", "");
           } catch (error) {
@@ -2707,8 +2763,13 @@
         async function saveConfig(scope) {
           if (!config) return;
           config.reset_time = byId("reset-time").value;
+          config.global_daily_limit = readInteger(byId("global-daily-limit").value);
           config.default_user_limit = readInteger(byId("default-user-limit").value);
           config.default_group_limit = readInteger(byId("default-group-limit").value);
+          if (!Number.isSafeInteger(config.global_daily_limit) || config.global_daily_limit < 0) {
+            setStatus(statusForScope(scope), "全局每日额度必须填写 0 或正整数。", "error");
+            return;
+          }
           const invalidLimit = (value) => !Number.isSafeInteger(value) || value < -1;
           if (
             invalidLimit(config.default_user_limit) ||
@@ -2919,6 +2980,9 @@
 
         byId("reset-time").addEventListener("input", (event) => {
           if (config) config.reset_time = event.currentTarget.value;
+        });
+        byId("global-daily-limit").addEventListener("input", (event) => {
+          if (config) config.global_daily_limit = readInteger(event.currentTarget.value);
         });
         byId("default-user-limit").addEventListener("input", (event) => {
           if (config) config.default_user_limit = readInteger(event.currentTarget.value);

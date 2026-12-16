@@ -43,6 +43,7 @@ class Reservation:
     units: int = 1
     bucket: str = "chat"
     external: bool = False
+    global_reserved: bool = True
 
 
 @dataclass(frozen=True)
@@ -138,43 +139,48 @@ class Store:
                 units INTEGER NOT NULL DEFAULT 1 CHECK (units >= 1),
                 bucket TEXT NOT NULL DEFAULT 'chat' CHECK (bucket IN ('chat', 'music')),
                 external_ticket INTEGER NOT NULL DEFAULT 0 CHECK (external_ticket IN (0, 1)),
+                global_reserved INTEGER NOT NULL DEFAULT 1 CHECK (global_reserved IN (0, 1)),
                 UNIQUE (platform_id, kind, target_id, request_id)
             );
             CREATE INDEX IF NOT EXISTS reservations_scope_period_status
                 ON reservations (period, platform_id, kind, target_id, status);
             """
         )
-        reservation_columns = {
-            row["name"] for row in self._conn.execute("PRAGMA table_info(reservations)")
-        }
-        if "units" not in reservation_columns:
-            self._conn.execute(
-                "ALTER TABLE reservations ADD COLUMN units INTEGER NOT NULL DEFAULT 1"
-            )
-        if "bucket" not in reservation_columns:
-            self._conn.execute(
-                "ALTER TABLE reservations ADD COLUMN bucket TEXT NOT NULL DEFAULT 'chat'"
-            )
-        if "external_ticket" not in reservation_columns:
-            self._conn.execute(
-                "ALTER TABLE reservations ADD COLUMN external_ticket INTEGER NOT NULL DEFAULT 0"
-            )
-        if "owner_process" not in reservation_columns:
-            self._conn.execute(
-                "ALTER TABLE reservations ADD COLUMN owner_process TEXT NOT NULL DEFAULT ''"
-            )
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS reservations_bucket_scope_period_status "
-            "ON reservations (bucket, period, platform_id, kind, target_id, status)"
-        )
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS music_usage ("
-            "period TEXT NOT NULL, platform_id TEXT NOT NULL, kind TEXT NOT NULL, "
-            "target_id TEXT NOT NULL, used INTEGER NOT NULL CHECK (used >= 0), "
-            "PRIMARY KEY (period, platform_id, kind, target_id))"
-        )
-
         with self._transaction() as conn:
+            reservation_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(reservations)")
+            }
+            if "units" not in reservation_columns:
+                conn.execute(
+                    "ALTER TABLE reservations ADD COLUMN units INTEGER NOT NULL DEFAULT 1"
+                )
+            if "bucket" not in reservation_columns:
+                conn.execute(
+                    "ALTER TABLE reservations ADD COLUMN bucket TEXT NOT NULL DEFAULT 'chat'"
+                )
+            if "external_ticket" not in reservation_columns:
+                conn.execute(
+                    "ALTER TABLE reservations ADD COLUMN external_ticket INTEGER NOT NULL DEFAULT 0"
+                )
+            if "owner_process" not in reservation_columns:
+                conn.execute(
+                    "ALTER TABLE reservations ADD COLUMN owner_process TEXT NOT NULL DEFAULT ''"
+                )
+            if "global_reserved" not in reservation_columns:
+                conn.execute(
+                    "ALTER TABLE reservations ADD COLUMN global_reserved INTEGER NOT NULL DEFAULT 1 "
+                    "CHECK (global_reserved IN (0, 1))"
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS reservations_bucket_scope_period_status "
+                "ON reservations (bucket, period, platform_id, kind, target_id, status)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS music_usage ("
+                "period TEXT NOT NULL, platform_id TEXT NOT NULL, kind TEXT NOT NULL, "
+                "target_id TEXT NOT NULL, used INTEGER NOT NULL CHECK (used >= 0), "
+                "PRIMARY KEY (period, platform_id, kind, target_id))"
+            )
             config_row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'config'"
             ).fetchone()
@@ -435,6 +441,31 @@ class Store:
             "period": period,
         }
 
+    @staticmethod
+    def _global_usage_in_transaction(
+        conn: sqlite3.Connection,
+        config: Mapping[str, object],
+        period: str,
+        reset_at: str,
+    ) -> dict:
+        counts = conn.execute(
+            "SELECT (SELECT COALESCE(SUM(used), 0) FROM usage WHERE period = ?) AS used, "
+            "(SELECT COALESCE(SUM(units), 0) FROM reservations WHERE period = ? "
+            "AND bucket = 'chat' AND status = 'pending' AND global_reserved = 1) AS reserved",
+            (period, period),
+        ).fetchone()
+        total = int(config["global_daily_limit"])
+        used = counts["used"]
+        reserved = counts["reserved"]
+        return {
+            "used": used,
+            "total": total,
+            "reserved": reserved,
+            "remaining": max(0, total - used - reserved) if total else None,
+            "reset_at": reset_at,
+            "period": period,
+        }
+
     def get_config(self) -> dict:
         if self._native_settings is not None:
             with self._lock:
@@ -541,70 +572,75 @@ class Store:
         config: Mapping[str, object],
         period: str,
         reset_at: str,
+        local_only: bool = False,
     ) -> tuple[Reservation | None, str | None, dict]:
         existing = conn.execute(
-            "SELECT token, period, status, units, bucket, external_ticket "
+            "SELECT token, period, status, units, bucket, external_ticket, global_reserved "
             "FROM reservations WHERE platform_id = ? AND kind = ? "
             "AND target_id = ? AND request_id = ?",
             (scope.platform_id, scope.kind, scope.target_id, request_id),
         ).fetchone()
+        snapshot = self._snapshot_in_transaction(
+            conn, scope, config, period, reset_at, bucket=bucket, total_override=total
+        )
         if existing is not None:
             if existing["status"] == "released":
-                return (
-                    None,
-                    "released",
-                    self._snapshot_in_transaction(
-                        conn,
-                        scope,
-                        config,
-                        period,
-                        reset_at,
-                        bucket=bucket,
-                        total_override=total,
-                    ),
-                )
-            reservation = Reservation(
-                existing["token"],
-                scope,
-                existing["period"],
-                int(existing["units"]),
-                existing["bucket"],
-                bool(existing["external_ticket"]),
-            )
-            return (
-                reservation,
-                None,
-                self._snapshot_in_transaction(
-                    conn,
+                return None, "released", snapshot
+            units = existing["units"]
+            bucket = existing["bucket"]
+            external = bool(existing["external_ticket"])
+            global_reserved = bool(existing["global_reserved"])
+            if local_only or global_reserved or existing["status"] == "committed":
+                reservation = Reservation(
+                    existing["token"],
                     scope,
-                    config,
-                    period,
-                    reset_at,
-                    bucket=bucket,
-                    total_override=total,
-                ),
-            )
+                    existing["period"],
+                    units,
+                    bucket,
+                    external,
+                    global_reserved,
+                )
+                return reservation, None, snapshot
 
-        snapshot = self._snapshot_in_transaction(
-            conn,
-            scope,
-            config,
-            period,
-            reset_at,
-            bucket=bucket,
-            total_override=total,
-        )
-        if total == -1:
-            return None, "blacklist", snapshot
-        if total > 0 and snapshot["remaining"] < units:
-            return None, "exhausted", snapshot
+        # An existing preflight ticket already holds session quota in its period.
+        reason = None
+        if existing is None or existing["period"] != period:
+            if total == -1:
+                reason = "blacklist"
+            elif total > 0 and snapshot["remaining"] < units:
+                reason = "exhausted"
+        if (
+            reason is None
+            and bucket == "chat"
+            and not local_only
+            and config["global_daily_limit"] > 0
+        ):
+            global_usage = self._global_usage_in_transaction(conn, config, period, reset_at)
+            if global_usage["remaining"] < units:
+                reason, snapshot = "global_exhausted", global_usage
+        if reason is not None:
+            if existing is not None:
+                conn.execute(
+                    "UPDATE reservations SET status = 'released' WHERE token = ?",
+                    (existing["token"],),
+                )
+            return None, reason, snapshot
+
+        if existing is not None:
+            token = existing["token"]
+            conn.execute(
+                "UPDATE reservations SET period = ?, global_reserved = 1 WHERE token = ?",
+                (period, token),
+            )
+            return Reservation(token, scope, period, units, bucket, external), None, snapshot
 
         token = uuid.uuid4().hex
         now_text = self._as_reset_at(self._now_local())
         conn.execute(
             "INSERT INTO reservations(token, request_id, platform_id, kind, target_id, "
             "period, status, owner_session, owner_process, created_at, units, bucket, "
-            "external_ticket) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+            "external_ticket, global_reserved) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
             (
                 token,
                 request_id,
@@ -618,9 +654,10 @@ class Store:
                 units,
                 bucket,
                 int(external),
+                int(not local_only),
             ),
         )
-        reservation = Reservation(token, scope, period, units, bucket, external)
+        reservation = Reservation(token, scope, period, units, bucket, external, not local_only)
         return reservation, None, snapshot
 
     def reserve(
@@ -632,6 +669,22 @@ class Store:
         bucket: str = "chat",
         external: bool = False,
     ) -> Reservation | None:
+        reservation, _, _ = self.reserve_with_decision(
+            scope, request_id, units=units, bucket=bucket, external=external
+        )
+        return reservation
+
+    def reserve_with_decision(
+        self,
+        scope: Scope,
+        request_id: str,
+        *,
+        units: int = 1,
+        bucket: str = "chat",
+        external: bool = False,
+        local_only: bool = False,
+    ) -> tuple[Reservation | None, str | None, dict]:
+        """Reserve a turn or confirm the global share of a session preflight ticket."""
         scope = self._validate_scope(scope)
         if not isinstance(request_id, str) or not request_id.strip():
             raise ValueError("request_id 不能为空")
@@ -643,10 +696,10 @@ class Store:
             raise ValueError("external 必须是布尔值")
         with self._transaction() as conn:
             if self._closing:
-                return None
+                return None, "unavailable", {}
             config = self._get_current_config(conn)
             period, reset_at = self._ensure_period(conn, config, self._now_local())
-            reservation, _reason, _snapshot = self._reserve_in_transaction(
+            return self._reserve_in_transaction(
                 conn,
                 scope,
                 request_id,
@@ -657,8 +710,8 @@ class Store:
                 config=config,
                 period=period,
                 reset_at=reset_at,
+                local_only=local_only,
             )
-            return reservation
 
     def reserve_music(self, scope: Scope, request_id: str) -> MusicReservationDecision:
         """Atomically reserve music in its selected bucket and return denial context."""
@@ -796,23 +849,42 @@ class Store:
         with self._transaction() as conn:
             config = self._get_current_config(conn)
             period, reset_at = self._ensure_period(conn, config, self._now_local())
-            scopes = conn.execute(
-                "SELECT platform_id, kind, target_id FROM usage WHERE period = ? "
-                "UNION SELECT platform_id, kind, target_id FROM reservations "
-                "WHERE period = ? AND status = 'pending' AND bucket = 'chat' "
-                "ORDER BY platform_id, kind, target_id",
-                (period, period),
-            ).fetchall()
-            return [
-                self._snapshot_in_transaction(
-                    conn,
-                    Scope(row["platform_id"], row["kind"], row["target_id"]),
-                    config,
-                    period,
-                    reset_at,
-                )
-                for row in scopes
-            ]
+            return self._list_usage_in_transaction(conn, config, period, reset_at)
+
+    def usage_report(self) -> dict:
+        """Read current session and global usage in the same accounting period."""
+        with self._transaction() as conn:
+            config = self._get_current_config(conn)
+            period, reset_at = self._ensure_period(conn, config, self._now_local())
+            return {
+                "usage": self._list_usage_in_transaction(conn, config, period, reset_at),
+                "global_usage": self._global_usage_in_transaction(conn, config, period, reset_at),
+            }
+
+    def _list_usage_in_transaction(
+        self,
+        conn: sqlite3.Connection,
+        config: Mapping[str, object],
+        period: str,
+        reset_at: str,
+    ) -> list[dict]:
+        scopes = conn.execute(
+            "SELECT platform_id, kind, target_id FROM usage WHERE period = ? "
+            "UNION SELECT platform_id, kind, target_id FROM reservations "
+            "WHERE period = ? AND status = 'pending' AND bucket = 'chat' "
+            "ORDER BY platform_id, kind, target_id",
+            (period, period),
+        ).fetchall()
+        return [
+            self._snapshot_in_transaction(
+                conn,
+                Scope(row["platform_id"], row["kind"], row["target_id"]),
+                config,
+                period,
+                reset_at,
+            )
+            for row in scopes
+        ]
 
     def list_music_usage(self) -> list[dict]:
         """Return current-period scopes with independent music usage or tickets."""

@@ -17,6 +17,7 @@ _SCALAR_KEYS = (
     "schema_version",
     "time_zone",
     "reset_time",
+    "global_daily_limit",
     "default_user_limit",
     "default_group_limit",
     "music_integration",

@@ -155,11 +155,11 @@ class WebAPI:
         return json_response({"saved": True, "config": normalized})
 
     async def get_usage(self):
-        """Return all currently tracked quota usage rows."""
+        """Return the shared quota summary and current per-session rows."""
         if not self._active:
             return error_response("插件页面 API 已停用", status_code=503)
         try:
-            usage = self.store.list_usage()
+            report = self.store.usage_report()
             compatibility = (
                 self.compatibility_status()
                 if callable(self.compatibility_status)
@@ -170,10 +170,16 @@ class WebAPI:
         except Exception:
             return error_response("读取配额用量失败", status_code=500)
 
-        usage_rows = [dict(row) for row in usage if isinstance(row, Mapping)]
+        usage_rows = [dict(row) for row in report["usage"] if isinstance(row, Mapping)]
         if not await self._add_display_names(usage_rows):
             return error_response("插件页面 API 已停用", status_code=503)
-        return json_response({"usage": usage_rows, "compatibility": compatibility})
+        return json_response(
+            {
+                "usage": usage_rows,
+                "global_usage": report["global_usage"],
+                "compatibility": compatibility,
+            }
+        )
 
     async def _add_display_names(self, usage_rows: list[dict]) -> bool:
         for row in usage_rows:

@@ -18,8 +18,10 @@ from .quota import Reservation, Scope, Store
 class _EventState:
     event: Any
     scope: Scope
+    request_id: str = ""
     reservation: Reservation | None = None
     status: str = "new"
+    global_denial: dict | None = None
     denial_notified: bool = False
     sends_wrapped: bool = False
     send_originals: dict[str, tuple[Any, bool]] = field(default_factory=dict)
@@ -241,7 +243,7 @@ class QuotaCompatibility:
         except Exception:
             pass
 
-    def reserve_event(self, event: Any) -> Reservation | None:
+    def reserve_event(self, event: Any, *, local_only: bool = False) -> Reservation | None:
         """Reserve one slot for this message's next LLM reply round."""
         if not self._active:
             return None
@@ -249,34 +251,44 @@ class QuotaCompatibility:
         if scope is None:
             return None
         state = self._event_state(event)
+        if state is not None and state.status == "denied":
+            return None
         if (
             state is not None
             and state.status in {"pending", "committed"}
-            and state.reservation
+            and state.reservation is not None
         ):
-            return state.reservation
-        if state is not None and state.status == "denied":
-            return None
-        direct = self._active_direct_reservation.get()
-        if direct is not None and direct.scope == scope:
+            if local_only or state.reservation.global_reserved or state.status == "committed":
+                return state.reservation
+        else:
+            if state is not None:
+                self._restore_event_sends(event)
+            direct = self._active_direct_reservation.get()
+            if direct is not None and direct.scope == scope:
+                state = _EventState(
+                    event=event,
+                    scope=scope,
+                    reservation=direct.reservation,
+                    status="pending",
+                    direct_workflow=direct,
+                )
+                direct.events.append(event)
+                self._store_event_state(state)
+                self._wrap_event_sends(event)
+                return direct.reservation
             state = _EventState(
-                event=event,
-                scope=scope,
-                reservation=direct.reservation,
-                status="pending",
-                direct_workflow=direct,
+                event=event, scope=scope, request_id=f"event:{uuid.uuid4().hex}"
             )
-            direct.events.append(event)
-            self._store_event_state(state)
-            self._wrap_event_sends(event)
-            return direct.reservation
-        state = _EventState(event=event, scope=scope)
-        reservation = self.store.reserve(scope, f"event:{uuid.uuid4().hex}")
+        reservation, reason, snapshot = self.store.reserve_with_decision(
+            scope, state.request_id, local_only=local_only
+        )
+        state.reservation = reservation
         if reservation is None:
             state.status = "denied"
+            if reason == "global_exhausted":
+                state.global_denial = snapshot
             self._store_event_state(state)
             return None
-        state.reservation = reservation
         state.status = "pending"
         self._store_event_state(state)
         self._wrap_event_sends(event)
@@ -301,7 +313,10 @@ class QuotaCompatibility:
         state = self._event_state(event)
         if not state or state.status != "pending" or not state.reservation:
             return False
-        succeeded = self.store.release(state.reservation.token)
+        # A proactive workflow can use several events and owns its reservation.
+        succeeded = state.direct_workflow is not None or self.store.release(
+            state.reservation.token
+        )
         state.status = "released"
         state.reservation = None
         return succeeded
@@ -497,13 +512,13 @@ class QuotaCompatibility:
             except Exception:
                 pass
 
-    def _denial_text(self, scope: Scope) -> str:
-        snapshot = self.store.snapshot(scope)
-        key = (
-            "blacklist_reply"
-            if snapshot["mode"] == "blacklist"
-            else "exhausted_reply"
-        )
+    def _denial_text(self, scope: Scope, global_denial: dict | None = None) -> str:
+        if global_denial is not None:
+            snapshot = global_denial
+            key = "global_exhausted_reply"
+        else:
+            snapshot = self.store.snapshot(scope)
+            key = "blacklist_reply" if snapshot["mode"] == "blacklist" else "exhausted_reply"
         text_settings = self.store.get_config().get("text_settings", {})
         template = str(
             text_settings.get(key, "")
@@ -511,9 +526,7 @@ class QuotaCompatibility:
             else ""
         )
         try:
-            return template.format_map(
-                {"used": snapshot["used"], "total": snapshot["total"]}
-            )
+            return template.format_map(snapshot)
         except (KeyError, ValueError):
             return template
 
@@ -579,7 +592,7 @@ class QuotaCompatibility:
         return False
 
     async def preflight_event(self, event: Any) -> bool:
-        """Reserve before message handlers can call direct provider methods."""
+        """Reserve session quota while general message handlers are running."""
         if self.is_system_command(event):
             return True
         if self.scope_from_event(event) is None:
@@ -587,7 +600,7 @@ class QuotaCompatibility:
             if callable(stop):
                 stop()
             return False
-        if self.reserve_event(event) is not None:
+        if self.reserve_event(event, local_only=True) is not None:
             return True
         await self.deny_event(event)
         return False
@@ -612,7 +625,7 @@ class QuotaCompatibility:
             scope.kind == "private" or self._is_group_mention(event)
         )
         if should_notify and not (state and state.denial_notified):
-            text = self._denial_text(scope)
+            text = self._denial_text(scope, state.global_denial if state else None)
             sender = getattr(event, "send", None)
             plain_result = getattr(event, "plain_result", None)
             if callable(sender) and callable(plain_result):

@@ -170,12 +170,15 @@ class MusicIntegration:
         values = {
             "used": snapshot.get("used", 0),
             "total": snapshot.get("total", 0),
+            "reserved": snapshot.get("reserved", 0),
             "remaining": snapshot.get("remaining", 0),
             "cost": decision.cost,
             "multiplier": decision.multiplier,
         }
         if decision.reason == "blacklist":
             key = "music_blacklist"
+        elif decision.reason == "global_exhausted":
+            key = "global_exhausted_reply"
         elif decision.reason == "shared_exhausted":
             key = "music_shared_exhausted"
         elif decision.reason == "exhausted":

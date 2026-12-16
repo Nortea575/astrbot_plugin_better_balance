@@ -18,6 +18,12 @@
     "obvious_hint": true,
     "hint": "使用北京时间（Asia/Shanghai）。修改重置时间会保留本期已用次数，并在下一个设定时刻重置。需要表格化设置和用量查看，可前往左侧“拓展功能 → 更好的额度管理”。"
   },
+  "global_daily_limit": {
+    "description": "全局每日额度",
+    "type": "int",
+    "default": 0,
+    "hint": "所有私聊和群聊共用。0 表示不限额，正整数表示每日可用次数。全局额度不足时会拦截新的 LLM 请求。"
+  },
   "default_user_limit": {
     "description": "默认私聊每日配额",
     "type": "int",
@@ -204,6 +210,7 @@
       "group_unlimited_reply": "本群今日已用 {used} 次，群额度不限。",
       "blacklist_reply": "当前会话已被禁止聊天，请联系管理员。",
       "exhausted_reply": "今日配额已用尽，请在下次重置后再试。",
+      "global_exhausted_reply": "今日全局聊天额度不足，当前可用 {remaining} 次。",
       "music_quota_exhausted": "今日点歌额度已用尽：已用 {used}/{total}，剩余 {remaining}。",
       "music_shared_exhausted": "本次点歌需要 {cost} 个聊天额度（倍率 {multiplier}），当前剩余 {remaining}。",
       "music_blacklist": "当前会话已被禁止点歌。",
@@ -261,6 +268,12 @@
         "type": "text",
         "default": "今日配额已用尽，请在下次重置后再试。",
         "hint": "支持 {used} 和 {total}；不要使用其他格式表达式。"
+      },
+      "global_exhausted_reply": {
+        "description": "全局额度不足回复",
+        "type": "text",
+        "default": "今日全局聊天额度不足，当前可用 {remaining} 次。",
+        "hint": "支持 {used}（已用）、{total}（总额）、{reserved}（预留）和 {remaining}（可用）。"
       },
       "music_quota_exhausted": {
         "description": "点歌独立额度耗尽回复",

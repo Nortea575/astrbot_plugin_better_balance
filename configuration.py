@@ -14,6 +14,7 @@ TEXT_DEFAULTS = {
     "group_unlimited_reply": "本群今日已用 {used} 次，群额度不限。",
     "blacklist_reply": "当前会话已被禁止聊天，请联系管理员。",
     "exhausted_reply": "今日配额已用尽，请在下次重置后再试。",
+    "global_exhausted_reply": "今日全局聊天额度不足，当前可用 {remaining} 次。",
     "music_quota_exhausted": "今日点歌额度已用尽：已用 {used}/{total}，剩余 {remaining}。",
     "music_shared_exhausted": "本次点歌需要 {cost} 个聊天额度（倍率 {multiplier}），当前剩余 {remaining}。",
     "music_blacklist": "当前会话已被禁止点歌。",
@@ -40,6 +41,7 @@ DEFAULT_CONFIG = {
     "schema_version": 2,
     "time_zone": "Asia/Shanghai",
     "reset_time": "00:00",
+    "global_daily_limit": 0,
     "default_user_limit": 70,
     "default_group_limit": 200,
     "user_groups": [],
@@ -58,7 +60,7 @@ DEFAULT_CONFIG = {
 }
 
 LEGACY_TEXT_KEYS = tuple(TEXT_DEFAULTS.keys())[:6]
-ALL_LEGACY_TEXT_KEYS = tuple(TEXT_DEFAULTS)
+ALL_LEGACY_TEXT_KEYS = tuple(key for key in TEXT_DEFAULTS if key != "global_exhausted_reply")
 BALANCE_KINDS = {
     "deepseek",
     "kimi",
@@ -80,6 +82,7 @@ _TEMPLATE_FIELDS = {
     "group_unlimited_reply": {"used", "total"},
     "blacklist_reply": {"used", "total"},
     "exhausted_reply": {"used", "total"},
+    "global_exhausted_reply": {"used", "total", "reserved", "remaining"},
     "music_quota_exhausted": {"used", "total", "remaining", "cost", "multiplier"},
     "music_shared_exhausted": {"used", "total", "remaining", "cost", "multiplier"},
     "music_blacklist": {"used", "total", "remaining", "cost", "multiplier"},
@@ -120,11 +123,10 @@ def migrate_text_settings(payload: Mapping[str, object]) -> dict:
     output = {}
     for key, default in TEXT_DEFAULTS.items():
         nested_value = nested.get(key)
-        legacy_value = payload.get(key)
         if nested_value is not None and nested_value != default:
             output[key] = copy.deepcopy(nested_value)
-        elif key in payload:
-            output[key] = copy.deepcopy(legacy_value)
+        elif key in ALL_LEGACY_TEXT_KEYS and key in payload:
+            output[key] = copy.deepcopy(payload[key])
         elif key in nested:
             output[key] = copy.deepcopy(nested_value)
         else:
@@ -237,6 +239,14 @@ def normalize_config(payload: object, base: Mapping[str, object]) -> dict:
     reset_time = raw.get("reset_time")
     if not isinstance(reset_time, str) or not _RESET_RE.fullmatch(reset_time):
         raise ValueError("reset_time 必须为 HH:mm 格式")
+
+    global_daily_limit = raw.get("global_daily_limit")
+    if (
+        isinstance(global_daily_limit, bool)
+        or not isinstance(global_daily_limit, int)
+        or global_daily_limit < 0
+    ):
+        raise ValueError("global_daily_limit 必须是 0 或正整数")
 
     limits = {}
     for key in ("default_user_limit", "default_group_limit"):
@@ -445,6 +455,7 @@ def normalize_config(payload: object, base: Mapping[str, object]) -> dict:
         "schema_version": 2,
         "time_zone": "Asia/Shanghai",
         "reset_time": reset_time,
+        "global_daily_limit": global_daily_limit,
         **limits,
         "user_groups": user_groups,
         "group_rules": group_rules,
