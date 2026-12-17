@@ -712,6 +712,15 @@
         color: var(--success);
       }
 
+      .result-magpie {
+        min-width: 320px;
+        max-width: 560px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        line-height: 1.65;
+        vertical-align: top;
+      }
+
       .text-section-heading {
         margin: 0 0 14px;
       }
@@ -978,8 +987,8 @@
               <thead>
                 <tr>
                   <th scope="col">别名</th>
-                  <th scope="col">余额</th>
-                  <th scope="col">币种</th>
+                  <th scope="col">余额／额度</th>
+                  <th scope="col">币种／来源</th>
                   <th scope="col">状态</th>
                   <th scope="col">其他数据或错误</th>
                 </tr>
@@ -1180,6 +1189,7 @@
           ["balance_volcengine", "火山引擎余额", "{别名}：{余额} {币种}", "支持 {别名}、{余额}、{币种}；不要使用其他格式表达式。"],
           ["balance_newapi", "NewAPI 网关余额", "{别名}（{查询范围}）：{余额} {币种}", "支持 {别名}、{余额}、{币种}、{查询范围}；不要使用其他格式表达式。"],
           ["balance_custom", "自定义服务余额", "{别名}：{余额} {币种}", "支持 {别名}、{余额}、{币种}；不要使用其他格式表达式。"],
+          ["balance_magpie", "Magpie 本机额度", "{别名}：Magpie 本机额度\n{明细}", "支持 {别名}、{明细}；{明细} 会保留多行额度明细，不要使用其他格式表达式。"],
         ];
         const otherTextKeys = [
           ["balance_all_failure", "全部查询失败", "{别名}：查询失败（{错误}）", "支持 {别名} 和 {错误}；不要使用其他格式表达式。"],
@@ -1224,6 +1234,7 @@
           ["aliyun", "阿里云 BSS"],
           ["volcengine", "火山引擎"],
           ["newapi", "NewAPI 网关"],
+          ["magpie", "Magpie"],
           ["custom_openai", "自定义（OpenAI 来源）"],
           ["custom_anthropic", "自定义（Anthropic 来源）"],
           ["custom", "自定义 HTTP"],
@@ -2182,24 +2193,32 @@
               const row = document.createElement("tr");
               makeCell(row, result.alias || (record ? record.alias : "未命名"));
               const rowValues = values && typeof values === "object" ? values : {};
-              const amount = Object.prototype.hasOwnProperty.call(rowValues, "余额") ? rowValues["余额"] : "—";
-              const currency = Object.prototype.hasOwnProperty.call(rowValues, "币种")
-                ? rowValues["币种"]
-                : record && record.settings && record.settings.currency
-                  ? record.settings.currency
-                  : "—";
-              makeCell(row, amount);
+              const magpieOk = result.kind === "magpie" && result.ok === true;
+              const amount = magpieOk
+                ? Object.prototype.hasOwnProperty.call(rowValues, "明细") ? rowValues["明细"] : "—"
+                : Object.prototype.hasOwnProperty.call(rowValues, "余额") ? rowValues["余额"] : "—";
+              const currency = magpieOk
+                ? "Magpie 本机缓存"
+                : Object.prototype.hasOwnProperty.call(rowValues, "币种")
+                  ? rowValues["币种"]
+                  : record && record.settings && record.settings.currency
+                    ? record.settings.currency
+                    : "—";
+              const amountCell = makeCell(row, amount);
+              if (magpieOk) amountCell.className = "result-magpie";
               makeCell(row, currency);
               const ok = result.ok === true;
               const statusCell = makeCell(row, (ok ? "成功" : "失败") + (result.cached ? " · 缓存" : ""));
               statusCell.className = ok ? "result-ok" : "result-error";
               const details = [];
               if (ok) {
-                Object.entries(rowValues).forEach(([key, value]) => {
-                  if (key !== "余额" && key !== "币种" && value != null && value !== "") {
-                    details.push(key + "：" + String(value));
-                  }
-                });
+                if (!magpieOk) {
+                  Object.entries(rowValues).forEach(([key, value]) => {
+                    if (key !== "余额" && key !== "币种" && value != null && value !== "") {
+                      details.push(key + "：" + String(value));
+                    }
+                  });
+                }
               } else if (result.error) {
                 details.push(String(result.error));
               } else if (result.error_code) {

@@ -12,12 +12,13 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, urlsplit
 
@@ -30,6 +31,7 @@ _KINDS = (
     "newapi",
     "aliyun",
     "volcengine",
+    "magpie",
     "custom_openai",
     "custom_anthropic",
     "custom",
@@ -37,6 +39,21 @@ _KINDS = (
 _CUSTOM_KINDS = {"custom_openai", "custom_anthropic", "custom"}
 _SUPPORTED_FIELDS = ("余额", "币种", "赠送余额", "充值余额", "代金券余额", "现金余额")
 _SENSITIVE_INPUTS = {"api_key", "access_key_secret"}
+_MAGPIE_SOURCE_GROUP = "magpie-local"
+_MAGPIE_BEIJING = timezone(timedelta(hours=8))
+_MAGPIE_INVALID_MESSAGE = "Magpie 未返回可识别的额度数据。"
+_MAGPIE_INVALID_PORT_MESSAGE = "Magpie 本机端口必须是 1–65535 的整数。"
+_MAGPIE_EMPTY_MESSAGE = "Magpie 暂无额度快照，请先在 Magpie 刷新额度后重试。"
+_MAGPIE_REMINDER = (
+    "仅显示本机缓存，不一定对应当前会话使用的账户；过期时请先在 Magpie 刷新额度。"
+)
+_MAGPIE_ERROR_MESSAGES = {
+    "authentication": "Magpie 未允许本机读取额度，请检查 Magpie 设置。",
+    "endpoint": "本机 Magpie 未提供额度接口，请检查端口或 Magpie 版本。",
+    "network": "无法连接本机 Magpie，请确认服务已启动。",
+    "invalid_response": _MAGPIE_INVALID_MESSAGE,
+    "http": "本机 Magpie 返回了重定向或异常状态，无法读取额度，请检查 Magpie 状态或版本。",
+}
 
 
 def _input(
@@ -237,6 +254,19 @@ _CATALOG = [
         ],
         "template_variables": ["别名", "余额", "币种"],
     },
+    {
+        "kind": "magpie",
+        "label": "Magpie",
+        "settings": {"port": "3425"},
+        "input_fields": [
+            _input(
+                "port",
+                "本机端口",
+                hint="仅连接本机回环地址的 Magpie gateway，默认 3425；只读取已有缓存，无需 API Key。",
+            ),
+        ],
+        "template_variables": ["别名", "明细"],
+    },
 ]
 
 _CUSTOM_DEFAULTS = {
@@ -358,6 +388,181 @@ def _currency(value: object, fallback: str = "") -> str:
     ):
         raise BalanceQueryError("invalid_response", "余额接口返回的币种格式无效")
     return candidate.upper()
+
+
+def _magpie_invalid() -> BalanceQueryError:
+    return BalanceQueryError("invalid_response", _MAGPIE_INVALID_MESSAGE)
+
+
+def _magpie_safe_text(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 120:
+        return None
+    if any(ord(char) < 32 or char == "@" for char in value):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _magpie_timestamp(value: object) -> datetime | None:
+    text = _magpie_safe_text(value)
+    if text is None:
+        return None
+    if text.endswith("z"):
+        text = text[:-1] + "Z"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=_MAGPIE_BEIJING)
+    return parsed
+
+
+def _magpie_time_text(value: datetime) -> str:
+    return value.astimezone(_MAGPIE_BEIJING).strftime("%Y-%m-%d %H:%M")
+
+
+def _magpie_is_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def _magpie_percent(value: object) -> int | float | None:
+    if not _magpie_is_number(value) or not 0 <= value <= 100:
+        return None
+    return value
+
+
+def _magpie_number_text(value: int | float) -> str:
+    if isinstance(value, int):
+        return str(value)
+    if value.is_integer():
+        return str(int(value))
+    return repr(value)
+
+
+def _magpie_port(settings: Mapping) -> int:
+    raw = settings.get("port", "3425")
+    if raw is None:
+        return 3425
+    if isinstance(raw, bool):
+        raise BalanceQueryError("invalid_configuration", _MAGPIE_INVALID_PORT_MESSAGE)
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return 3425
+        if not re.fullmatch(r"[0-9]+", text):
+            raise BalanceQueryError(
+                "invalid_configuration", _MAGPIE_INVALID_PORT_MESSAGE
+            )
+        digits = text.lstrip("0") or "0"
+        if len(digits) > 5:
+            raise BalanceQueryError(
+                "invalid_configuration", _MAGPIE_INVALID_PORT_MESSAGE
+            )
+        value = int(digits)
+    else:
+        raise BalanceQueryError("invalid_configuration", _MAGPIE_INVALID_PORT_MESSAGE)
+    if not 1 <= value <= 65535:
+        raise BalanceQueryError("invalid_configuration", _MAGPIE_INVALID_PORT_MESSAGE)
+    return value
+
+
+def _magpie_window_reading(raw: Mapping, now: datetime) -> tuple[str, str]:
+    name = _magpie_safe_text(raw.get("name")) or "额度"
+    resets_at = _magpie_timestamp(raw.get("resetsAt"))
+    unread = bool(raw.get("notReadSince")) or (
+        resets_at is not None and resets_at <= now
+    )
+    if unread:
+        return name, "重置后尚未刷新"
+    if raw.get("unlimited") is True:
+        return name, "不限量"
+    balance = raw.get("balance")
+    measured = not raw.get("text") and balance is None
+    used = _magpie_percent(raw.get("used")) if measured else None
+    remaining = _magpie_percent(raw.get("remaining")) if measured else None
+    if remaining is not None:
+        if used is not None:
+            reading = (
+                f"剩余 {_magpie_number_text(remaining)}%"
+                f"（已用 {_magpie_number_text(used)}%）"
+            )
+        else:
+            reading = f"剩余 {_magpie_number_text(remaining)}%"
+        if resets_at is not None:
+            reading = f"{reading}；重置于 {_magpie_time_text(resets_at)}"
+        return name, reading
+    display = _magpie_safe_text(raw.get("balanceText"))
+    if display is None and _magpie_is_number(balance):
+        display = _magpie_number_text(balance)
+        unit = _magpie_safe_text(raw.get("unit"))
+        if unit is not None:
+            display = f"{display} {unit}"
+    if display is None:
+        display = _magpie_safe_text(raw.get("display"))
+    if display is not None:
+        return name, display
+    if used is not None:
+        return name, f"已用 {_magpie_number_text(used)}%"
+    return name, "暂无数据"
+
+
+def _magpie_entry_block(raw: object, now: datetime) -> str:
+    if not isinstance(raw, Mapping):
+        raise _magpie_invalid()
+    provider = _magpie_safe_text(raw.get("provider"))
+    kind = raw.get("kind")
+    if provider is None or kind not in ("plan", "balance", "subscription"):
+        raise _magpie_invalid()
+    windows_raw = raw.get("windows")
+    if not isinstance(windows_raw, list) or any(
+        not isinstance(window, Mapping) for window in windows_raw
+    ):
+        raise _magpie_invalid()
+    type_label = {"plan": "套餐", "balance": "余额", "subscription": "订阅"}[kind]
+    plan = _magpie_safe_text(raw.get("plan"))
+    balance = _magpie_safe_text(raw.get("balance"))
+    as_of = _magpie_timestamp(raw.get("readAt")) or _magpie_timestamp(
+        raw.get("asOf")
+    )
+    failed = bool(raw.get("error") or raw.get("readError"))
+    header = f"{provider} · {type_label}"
+    if plan is not None:
+        header = f"{header} · {plan}"
+    lines = [header]
+    if balance is not None:
+        lines.append(f"余额：{balance}")
+    if windows_raw:
+        for window in windows_raw:
+            name, reading = _magpie_window_reading(window, now)
+            lines.append(f"  {name}：{reading}")
+    else:
+        lines.append("  暂无已缓存的额度窗口。")
+    if as_of is not None:
+        lines.append(f"快照时间：{_magpie_time_text(as_of)}")
+    if failed:
+        lines.append("上次刷新失败，数据可能已过期。")
+    return "\n".join(lines)
+
+
+def _magpie_report(payload: object, now: datetime | None = None) -> str:
+    """Validate a Magpie quota payload and format only whitelisted cached data."""
+    if not isinstance(payload, Mapping) or payload.get("object") != "list":
+        raise _magpie_invalid()
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise _magpie_invalid()
+    current = now if now is not None else datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=_MAGPIE_BEIJING)
+    blocks = [_magpie_entry_block(item, current) for item in data]
+    if not blocks:
+        return _MAGPIE_EMPTY_MESSAGE
+    return "\n\n".join([*blocks, _MAGPIE_REMINDER])
 
 
 def _read_pointer(document: object, pointer: str) -> object:
@@ -656,7 +861,10 @@ class BalanceService:
                     continue
                 item = copy.deepcopy(item)
                 item["provider_ids"] = provider_ids
-                if item["credential_ref"] not in provider_ids:
+                if (
+                    item["kind"] != "magpie"
+                    and item["credential_ref"] not in provider_ids
+                ):
                     item["credential_ref"] = provider_ids[0]
                 matches = []
                 for provider_id in provider_ids:
@@ -680,7 +888,9 @@ class BalanceService:
                     "alias": alias,
                     "kind": item["kind"],
                     "provider_ids": provider_ids,
-                    "credential_ref": item["credential_ref"],
+                    "credential_ref": (
+                        "" if item["kind"] == "magpie" else item["credential_ref"]
+                    ),
                     "settings": self._default_settings(item["kind"]),
                     "origin": "scan",
                     "scan_status": item["scan_status"],
@@ -693,22 +903,39 @@ class BalanceService:
                 index = result_index_by_id[target["id"]]
                 before = copy.deepcopy(result_records[index])
                 current = result_records[index]
-                # Keep user edits to alias/settings and stable id while refreshing provider links.
-                current["kind"] = item["kind"]
-                current["provider_ids"] = provider_ids
-                if not current["credential_ref"]:
-                    current["credential_ref"] = item["credential_ref"]
-                current["scan_status"] = item["scan_status"]
-                current["scan_note"] = item["scan_note"]
-                if _text(current["settings"].get("api_key")) and current["kind"] in {
-                    "deepseek",
-                    "kimi",
-                    "openrouter",
-                }:
-                    current["scan_status"] = "configured"
-                    current["scan_note"] = ""
-                if not current["settings"]:
-                    current["settings"] = self._default_settings(current["kind"])
+                if (
+                    item["kind"] == "magpie"
+                    and current["origin"] == "scan"
+                    and current["kind"] != "magpie"
+                ):
+                    others = [
+                        record
+                        for record in result_records
+                        if record["id"] != current["id"]
+                        and record["id"] not in duplicate_scan_ids
+                    ]
+                    current["alias"] = self._unique_alias(item["alias"], others)
+                    current["kind"] = "magpie"
+                    current["provider_ids"] = provider_ids
+                    current["credential_ref"] = ""
+                    current["settings"] = self._default_settings("magpie")
+                    current["scan_status"] = item["scan_status"]
+                    current["scan_note"] = item["scan_note"]
+                else:
+                    # Keep user edits to alias/settings and stable id while refreshing provider links.
+                    current["kind"] = item["kind"]
+                    current["provider_ids"] = provider_ids
+                    if not current["credential_ref"]:
+                        current["credential_ref"] = item["credential_ref"]
+                    current["scan_status"] = item["scan_status"]
+                    current["scan_note"] = item["scan_note"]
+                    if _text(current["settings"].get("api_key")) and current[
+                        "kind"
+                    ] in {"deepseek", "kimi", "openrouter"}:
+                        current["scan_status"] = "configured"
+                        current["scan_note"] = ""
+                    if not current["settings"]:
+                        current["settings"] = self._default_settings(current["kind"])
                 if current != before:
                     updated.append(copy.deepcopy(current))
                 target = current
@@ -805,6 +1032,8 @@ class BalanceService:
                 effective_base = _text(raw_source.get("api_base"))
             host = self._host(effective_base)
             kind = self._kind_for_host(host)
+            if kind is None and self._is_magpie_base(effective_base):
+                kind = "magpie"
             key_count = self._provider_key_count(provider_config)
             if kind is None:
                 kind = {
@@ -821,6 +1050,9 @@ class BalanceService:
                     )
                     if not effective_base:
                         note = "Provider 未提供 API Base；需手动配置独立余额 HTTP 地址和字段映射。"
+            elif kind == "magpie":
+                status = "configured"
+                note = ""
             elif kind == "openrouter":
                 status = "needs_configuration"
                 note = "OpenRouter 查询需要单独配置 Management Key；扫描到的模型 Key 不会用于此接口。"
@@ -840,7 +1072,10 @@ class BalanceService:
                 status = "needs_configuration"
                 note = "Provider 未配置单一 API Key；请检查余额查询凭证。"
 
-            source_group = provider_source_id if can_merge_source else provider_id
+            if kind == "magpie":
+                source_group = _MAGPIE_SOURCE_GROUP
+            else:
+                source_group = provider_source_id if can_merge_source else provider_id
             candidates.append(
                 {
                     "provider_id": provider_id,
@@ -868,6 +1103,9 @@ class BalanceService:
             if kind == "custom":
                 group_status = "unrecognized"
                 group_note = items[0]["note"]
+            elif kind == "magpie":
+                group_status = "configured"
+                group_note = ""
             elif kind in {
                 "openrouter",
                 "aliyun",
@@ -897,22 +1135,25 @@ class BalanceService:
                     )
                 )
             label = _CATALOG_BY_KIND[kind]["label"]
-            alias_prefix = re.sub(r"\s+", "", label.split("（")[0])
-            slug = re.sub(r"\s+", "", source_group)
-            slug = re.sub(r"[^\w-]+", "", slug, flags=re.UNICODE)[:20]
-            alias = (
-                f"{alias_prefix}-{slug}"
-                if slug
-                else f"{alias_prefix}-{provider_ids[0]}"
-            )
+            if kind == "magpie":
+                alias = "Magpie"
+            else:
+                alias_prefix = re.sub(r"\s+", "", label.split("（")[0])
+                slug = re.sub(r"\s+", "", source_group)
+                slug = re.sub(r"[^\w-]+", "", slug, flags=re.UNICODE)[:20]
+                alias = (
+                    f"{alias_prefix}-{slug}"
+                    if slug
+                    else f"{alias_prefix}-{provider_ids[0]}"
+                )
             seed = f"{kind}:{source_group}"
             stable_id = "scan-" + hashlib.sha256(seed.encode()).hexdigest()[:16]
             credential_ref = provider_ids[0] if len(provider_ids) == 1 else ""
             if len(provider_ids) > 1:
                 # Shared source credential resolution uses the first stable member ID.
                 credential_ref = provider_ids[0]
-            if kind in {"aliyun", "volcengine"}:
-                # Their model providers do not carry the cloud-account credentials.
+            if kind in {"aliyun", "volcengine", "magpie"}:
+                # Cloud accounts and Magpie do not use the model-provider credentials.
                 credential_ref = ""
             result.append(
                 {
@@ -967,6 +1208,27 @@ class BalanceService:
             return (urlsplit(url).hostname or "").lower().rstrip(".")
         except ValueError:
             return ""
+
+    @staticmethod
+    def _is_magpie_base(url: str) -> bool:
+        if not isinstance(url, str):
+            return False
+        value = url.strip()
+        if not value or "?" in value or "#" in value:
+            return False
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.scheme.lower() != "http" or port != 3425:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        hostname = (parsed.hostname or "").lower()
+        if hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return False
+        return parsed.path.rstrip("/") == "/v1"
 
     @staticmethod
     def _meta_field(meta, name: str):
@@ -1095,7 +1357,9 @@ class BalanceService:
             )
         settings = record["settings"]
         kind = record["kind"]
-        if kind in {"aliyun", "volcengine"}:
+        if kind == "magpie":
+            rows = await self._query_magpie(record)
+        elif kind in {"aliyun", "volcengine"}:
             rows = await self._query_cloud(kind, record)
         else:
             auth_mode = _text(settings.get("auth_mode", "bearer")).lower()
@@ -1131,6 +1395,8 @@ class BalanceService:
     @staticmethod
     def _has_explicit_config(record: Mapping) -> bool:
         settings = record["settings"]
+        if record["kind"] == "magpie":
+            return True
         if record["kind"] == "newapi":
             return bool(
                 _text(settings.get("base_url"))
@@ -1226,6 +1492,22 @@ class BalanceService:
             if meta is not None and _text(self._meta_field(meta, "id")) == provider_id:
                 return provider
         return None
+
+    async def _query_magpie(self, record: dict) -> list[dict]:
+        port = _magpie_port(record["settings"])
+        url = f"http://127.0.0.1:{port}/v1/magpie/quotas?kept=1&holds=0"
+        try:
+            payload = await self._http_json("GET", url, allow_redirects=False)
+            detail = _magpie_report(payload)
+        except asyncio.TimeoutError:
+            raise
+        except BalanceQueryError as error:
+            message = _MAGPIE_ERROR_MESSAGES.get(
+                error.code,
+                "本机 Magpie 返回异常状态，无法读取额度，请检查 Magpie 状态或版本。",
+            )
+            raise BalanceQueryError(error.code, message) from None
+        return [{"明细": detail}]
 
     async def _query_standard(
         self, kind: str, record: dict, api_key: str

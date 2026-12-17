@@ -230,7 +230,8 @@
       "usage_reply": "最近{时间}全局 Token 用量：{token}。",
       "usage_failure": "暂时无法读取全局 Token 用量。",
       "help_reply": "{命令列表}",
-      "balance_newapi": "{别名}（{查询范围}）：{余额} {币种}"
+      "balance_newapi": "{别名}（{查询范围}）：{余额} {币种}",
+      "balance_magpie": "{别名}：Magpie 本机额度\n{明细}"
     },
     "items": {
       "quota_reply": {
@@ -394,6 +395,12 @@
         "type": "text",
         "default": "{别名}（{查询范围}）：{余额} {币种}",
         "hint": "支持 {别名}、{余额}、{币种}、{查询范围}；不要使用其他格式表达式。"
+      },
+      "balance_magpie": {
+        "description": "Magpie 本机额度回复",
+        "type": "text",
+        "default": "{别名}：Magpie 本机额度\n{明细}",
+        "hint": "支持 {别名}、{明细}；{明细} 会保留多行额度明细，不要使用其他格式表达式。"
       }
     },
     "hint": "图形化管理页与此对象共用配置。占位符仅支持字段提示中列出的名称，不支持任意格式表达式。"
@@ -438,7 +445,7 @@
     "description": "余额查询供应商记录",
     "type": "template_list",
     "default": [],
-    "hint": "NewAPI 可填写网关地址和 API Key；自定义兼容服务必须填写真实余额 URL。扫描只识别本地 AstrBot 供应商信息，不发起余额请求。",
+    "hint": "NewAPI 可填写网关地址和 API Key；自定义兼容服务必须填写真实余额 URL。Magpie 仅连接本机回环 gateway 读取已有额度缓存，无需 Key。扫描只识别本地 AstrBot 供应商信息，不发起余额请求。",
     "templates": {
       "deepseek": {
         "name": "DeepSeek",
@@ -1598,6 +1605,78 @@
             "description": "扫描状态",
             "type": "string",
             "default": "needs_configuration",
+            "invisible": true
+          },
+          "scan_note": {
+            "description": "扫描说明",
+            "type": "string",
+            "default": "",
+            "invisible": true
+          }
+        }
+      },
+      "magpie": {
+        "name": "Magpie",
+        "hint": "读取本机 Magpie gateway 的已有额度缓存，不调用模型、不使用 API Key。",
+        "display_item": "alias",
+        "hide_hint_in_list": true,
+        "items": {
+          "id": {
+            "description": "记录标识",
+            "type": "string",
+            "default": "",
+            "invisible": true
+          },
+          "alias": {
+            "description": "别名",
+            "type": "string",
+            "default": "",
+            "hint": "必填且唯一；不得包含空白字符；保留字：所有、当前、用量。"
+          },
+          "kind": {
+            "description": "类型",
+            "type": "string",
+            "default": "magpie",
+            "invisible": true
+          },
+          "provider_ids": {
+            "description": "绑定的 AstrBot 供应商 ID",
+            "type": "list",
+            "default": [],
+            "hint": "可多选供应商；绑定仅按 ID 保存，不读取或显示供应商密钥。"
+          },
+          "credential_ref": {
+            "description": "单 Key 凭证引用",
+            "type": "string",
+            "default": "",
+            "invisible": true,
+            "hint": "Magpie 无需凭证，保持为空。"
+          },
+          "settings": {
+            "description": "Magpie 本机设置",
+            "type": "object",
+            "default": {
+              "port": "3425"
+            },
+            "items": {
+              "port": {
+                "description": "本机端口",
+                "type": "string",
+                "default": "3425",
+                "hint": "仅连接本机回环地址的 Magpie gateway，默认 3425；只读取已有缓存，无需 API Key。"
+              }
+            }
+          },
+          "origin": {
+            "description": "记录来源",
+            "type": "string",
+            "default": "manual",
+            "invisible": true
+          },
+          "scan_status": {
+            "description": "扫描状态",
+            "type": "string",
+            "default": "configured",
             "invisible": true
           },
           "scan_note": {

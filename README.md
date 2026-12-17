@@ -1,8 +1,8 @@
 # 更好的额度管理
 
-更好的额度管理是面向 AstrBot QQ（aiocqhttp）机器人的插件，可设置每日私聊、群聊及全局共享聊天额度，查询模型供应商余额和全局 Token 用量，并可选接入 Better Music 点歌额度。
+更好的额度管理是面向 AstrBot QQ（aiocqhttp）机器人的插件，可设置每日私聊、群聊及全局共享聊天额度，查询模型供应商余额、Magpie 本机额度和全局 Token 用量，并可选接入 Better Music 点歌额度。
 
-- 版本：1.1.0
+- 版本：1.2.0
 - 适用版本：AstrBot 4.29.3 及以上
 - 平台：aiocqhttp
 - [下载发布包](https://github.com/Nortea575/astrbot_plugin_better_balance/releases) · [源码仓库](https://github.com/Nortea575/astrbot_plugin_better_balance) · [问题反馈](https://github.com/Nortea575/astrbot_plugin_better_balance/issues) · [更新日志](CHANGELOG.md)
@@ -19,7 +19,8 @@
 ## 主要功能
 
 - 为私聊用户、用户组成员和 QQ 群设置每日聊天额度，也可为整个 AstrBot 实例设置共享上限。
-- 查询 DeepSeek、Kimi、OpenRouter、阿里云 BSS、火山引擎和 NewAPI 等供应商余额，也可配置自定义余额接口。
+- 查询 DeepSeek、Kimi、OpenRouter、阿里云 BSS、火山引擎和 NewAPI 等供应商余额，也可配置自定义余额接口或查询 Magpie 本机额度。
+- 读取 Magpie 本机已有缓存，展示多个上游的套餐、钱包余额、额度窗口与快照时间，无需 API Key。
 - 查看 AstrBot 已记录的全局 Token 用量。
 - 选择将点歌额度计入聊天额度，或单独管理点歌额度。
 - 在管理页编辑聊天额度、余额查询、Token 用量、命令与帮助、点歌联动五类回复文本。
@@ -67,6 +68,14 @@ NewAPI 记录可查询账户或令牌额度，并可选择按站点配置显示�
 “自定义（OpenAI 来源）”和“自定义（Anthropic 来源）”是自定义接口配置类型，不会自动调用 OpenAI 或 Anthropic 官方余额接口，也不会从模型 API 地址推导余额地址。使用这两种类型或自定义 HTTP 时，需要填写实际可用的余额 URL、认证信息和 JSON Pointer 响应字段映射。
 
 全局 Token 用量取决于 AstrBot 已记录的请求。没有进入 AstrBot 统计记录的请求（例如直接调用 Provider 的请求）不会计入。
+
+## Magpie 本机额度
+
+Magpie 使用本机回环 gateway 的已有额度缓存，默认端口 3425，无需 API Key。查询只请求 `127.0.0.1` 的只读额度接口，不调用模型、不使用模型供应商 Key、不发送认证信息或 Cookie、不跟随重定向、不走代理，也不会触发 Magpie 向上游刷新额度。请先在 Magpie 刷新额度；缓存过期时同样请先在 Magpie 刷新后重试。
+
+当 AstrBot 当前会话使用 Magpie 模型时，`余额` 和 `余额 当前` 返回 Magpie 的额度快照，例如唤醒词为 `%A` 时发送 `%A余额`。当前会话使用其他模型时，可切换到 Magpie 模型，或使用 `余额 所有`、`余额 <别名>` 查询。自动扫描会识别 API Base 为 `http://127.0.0.1:3425/v1`（主机名也可为 `localhost` 或 `[::1]`）的 Magpie 模型 Provider，并把它们归并为一条别名为 `Magpie` 的记录；也可以在管理页手动添加 Magpie 记录并填写 1–65535 的本机端口。手动记录优先保留自己的绑定、别名和设置。
+
+结果展示 Magpie 的全部上游快照，包括套餐、余额或订阅类型，各额度窗口的剩余/已用百分比与重置时间、钱包余额与单位、不限量或重置后尚未刷新状态、快照时间及上次刷新失败提示。重置后的占位百分比不会显示为真实用量。它展示的是多个上游、多个窗口的状态，不是单个 OpenAI 账户的美元余额，也不一定对应当前会话正在使用的账户；过期或需要核对时请先在 Magpie 刷新额度。
 
 ## Better Music 点歌额度联动
 
