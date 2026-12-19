@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import inspect
 import os
@@ -12,6 +13,17 @@ from functools import wraps
 from typing import Any, Callable
 
 from .quota import Reservation, Scope, Store
+
+
+# Proactive Chat 1.3 replaced the three original mixins with a service pipeline.
+_PROACTIVE_ADAPTERS = {
+    "llm_adapter.py": ("llm", "LlmMixin", "_generate_llm_response"),
+    "message_sender.py": ("sender", "SenderMixin", "_send_proactive_message"),
+    "chat_flow.py": ("flow", "ProactiveCoreMixin", "check_and_chat"),
+    "services/llm_service.py": ("llm", "LlmService", "generate_llm_response"),
+    "services/sender_service.py": ("sender", "SenderService", "send_proactive_message"),
+    "pipeline/pipeline_runner.py": ("flow", "PipelineRunner", "run"),
+}
 
 
 @dataclass
@@ -243,6 +255,33 @@ class QuotaCompatibility:
         except Exception:
             pass
 
+        if getattr(state.event, "_proactive_plugin", None) is not None:
+            self._track_proactive_job(state)
+
+    def _track_proactive_job(self, state: _EventState) -> None:
+        events = self._active_proactive_events.get()
+        if events is not None:
+            if state.event not in events:
+                events.append(state.event)
+            return
+
+        # On hot load the first LLM hook may already be mid-pipeline.
+        # Catch cancellation without keeping the entire event alive.
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            return
+        if task is None:
+            return
+        event_id, request_id = id(state.event), state.request_id
+
+        def finish_job(_task: Any) -> None:
+            current = self._events.get(event_id)
+            if current is not None and current.request_id == request_id:
+                self.settle_event_workflow(current.event)
+
+        task.add_done_callback(finish_job)
+
     def reserve_event(self, event: Any, *, local_only: bool = False) -> Reservation | None:
         """Reserve one slot for this message's next LLM reply round."""
         if not self._active:
@@ -341,6 +380,10 @@ class QuotaCompatibility:
     def _wrap_event_sends(self, event: Any) -> None:
         state = self._event_state(event)
         if state is None or getattr(state, "sends_wrapped", False):
+            return
+        # Proactive Chat aggregates text, TTS, segments and fallback delivery.
+        # An individual send (including an unrelated hook) is not its verdict.
+        if getattr(event, "_proactive_plugin", None) is not None:
             return
         originals: dict[str, tuple[Any, bool]] = {}
 
@@ -500,7 +543,7 @@ class QuotaCompatibility:
 
     def settle_event_workflow(self, event: Any) -> None:
         """Release unfinished reservations and restore per-event send wrappers."""
-        if self._active_delivery_for(event) is not None:
+        if not self._active or self._active_delivery_for(event) is not None:
             return
         self.release_event(event)
         self._restore_event_sends(event)
@@ -614,11 +657,11 @@ class QuotaCompatibility:
             if callable(stop):
                 stop()
             return
-        background = False
+        background = getattr(event, "_proactive_plugin", None) is not None
         getter = getattr(event, "get_extra", None)
         if callable(getter):
             try:
-                background = bool(getter("_better_balance_background"))
+                background = background or bool(getter("_better_balance_background"))
             except Exception:
                 pass
         should_notify = not background and (
@@ -810,7 +853,7 @@ class QuotaCompatibility:
 
         self._patch_descriptor(owner, "process", build)
 
-    def _patch_proactive_generation(self, owner: type) -> None:
+    def _patch_proactive_generation(self, owner: type, name: str) -> None:
         def build(original: Any) -> Any:
             @wraps(original)
             async def wrapped(instance: Any, *args: Any, **kwargs: Any):
@@ -844,9 +887,9 @@ class QuotaCompatibility:
 
             return wrapped
 
-        self._patch_descriptor(owner, "_generate_llm_response", build)
+        self._patch_descriptor(owner, name, build)
 
-    def _patch_proactive_sender(self, owner: type) -> None:
+    def _patch_proactive_sender(self, owner: type, name: str) -> None:
         def build(original: Any) -> Any:
             @wraps(original)
             async def wrapped(instance: Any, *args: Any, **kwargs: Any):
@@ -863,17 +906,17 @@ class QuotaCompatibility:
                     if event is not None:
                         self.settle_event_workflow(event)
                     raise
-                if event is not None:
-                    if sent:
+                if event is not None and self._active:
+                    if sent is True or (name == "_send_proactive_message" and sent):
                         self.commit_event(event)
                     self.settle_event_workflow(event)
                 return sent
 
             return wrapped
 
-        self._patch_descriptor(owner, "_send_proactive_message", build)
+        self._patch_descriptor(owner, name, build)
 
-    def _patch_proactive_chat_flow(self, owner: type) -> None:
+    def _patch_proactive_chat_flow(self, owner: type, name: str) -> None:
         def build(original: Any) -> Any:
             @wraps(original)
             async def wrapped(instance: Any, *args: Any, **kwargs: Any):
@@ -882,13 +925,29 @@ class QuotaCompatibility:
                 try:
                     return await original(instance, *args, **kwargs)
                 finally:
+                    self._active_proactive_events.reset(token)
                     for event in events:
                         self.settle_event_workflow(event)
-                    self._active_proactive_events.reset(token)
 
             return wrapped
 
-        self._patch_descriptor(owner, "check_and_chat", build)
+        self._patch_descriptor(owner, name, build)
+
+    def _patch_proactive_abort(self, owner: type) -> None:
+        """Release before rescheduling, including a job already running at install."""
+        def build(original: Any) -> Any:
+            @wraps(original)
+            def wrapped(ctx: Any, *args: Any, **kwargs: Any):
+                try:
+                    return original(ctx, *args, **kwargs)
+                finally:
+                    event = getattr(ctx, "event", None)
+                    if event is not None:
+                        self.settle_event_workflow(event)
+
+            return wrapped
+
+        self._patch_descriptor(owner, "abort", build)
 
     def _patch_decision_ai(self, owner: type, name: str, decision_result: bool) -> None:
         def build(original: Any) -> Any:
@@ -1001,32 +1060,28 @@ class QuotaCompatibility:
             self._patch_respond_stage(respond_class)
             self._installed["core_respond_stage"] = self._is_patched(respond_class, "process")
 
+        patch_proactive = {
+            "llm": self._patch_proactive_generation,
+            "sender": self._patch_proactive_sender,
+            "flow": self._patch_proactive_chat_flow,
+        }
         for module in tuple(sys.modules.values()):
             filename = str(getattr(module, "__file__", "")).replace("\\", "/").casefold()
-            if "/astrbot_plugin_proactive_chat/core/llm_adapter.py" in filename:
-                mixin = getattr(module, "LlmMixin", None)
-                if isinstance(mixin, type):
-                    self._discovered["proactive_chat_llm"] = True
-                    self._patch_proactive_generation(mixin)
-                    self._installed["proactive_chat_llm"] = self._is_patched(
-                        mixin, "_generate_llm_response"
-                    )
-            elif "/astrbot_plugin_proactive_chat/core/message_sender.py" in filename:
-                mixin = getattr(module, "SenderMixin", None)
-                if isinstance(mixin, type):
-                    self._discovered["proactive_chat_sender"] = True
-                    self._patch_proactive_sender(mixin)
-                    self._installed["proactive_chat_sender"] = self._is_patched(
-                        mixin, "_send_proactive_message"
-                    )
-            elif "/astrbot_plugin_proactive_chat/core/chat_flow.py" in filename:
-                mixin = getattr(module, "ProactiveCoreMixin", None)
-                if isinstance(mixin, type):
-                    self._discovered["proactive_chat_flow"] = True
-                    self._patch_proactive_chat_flow(mixin)
-                    self._installed["proactive_chat_flow"] = self._is_patched(
-                        mixin, "check_and_chat"
-                    )
+            if "/astrbot_plugin_proactive_chat/core/" in filename:
+                path = filename.rsplit("/astrbot_plugin_proactive_chat/core/", 1)[1]
+                if path == "domain/request_context.py":
+                    context = getattr(module, "ProactiveContext", None)
+                    if isinstance(context, type):
+                        self._patch_proactive_abort(context)
+                if path not in _PROACTIVE_ADAPTERS:
+                    continue
+                role, class_name, method = _PROACTIVE_ADAPTERS[path]
+                owner = getattr(module, class_name, None)
+                if isinstance(owner, type):
+                    key = f"proactive_chat_{role}"
+                    self._discovered[key] = True
+                    patch_proactive[role](owner, method)
+                    self._installed[key] = self._is_patched(owner, method)
             elif "/astrbot_plugin_group_chat_plus/utils/decision_ai.py" in filename:
                 decision_ai = getattr(module, "DecisionAI", None)
                 if isinstance(decision_ai, type):
