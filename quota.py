@@ -369,6 +369,11 @@ class Store:
                 return int(rule["daily_limit"])
         return int(config["default_group_limit"])
 
+    @staticmethod
+    def _is_global_whitelisted(config: Mapping[str, object], scope: Scope) -> bool:
+        """An effective local limit of zero exempts a scope from global quotas."""
+        return Store._total_for(config, scope) == 0
+
     def _get_current_config(self, conn: sqlite3.Connection | None = None) -> dict:
         if self._native_settings is not None:
             return _normalize_config(self._native_settings.load(), _default_config())
@@ -448,15 +453,25 @@ class Store:
         period: str,
         reset_at: str,
     ) -> dict:
-        counts = conn.execute(
-            "SELECT (SELECT COALESCE(SUM(used), 0) FROM usage WHERE period = ?) AS used, "
-            "(SELECT COALESCE(SUM(units), 0) FROM reservations WHERE period = ? "
-            "AND bucket = 'chat' AND status = 'pending' AND global_reserved = 1) AS reserved",
-            (period, period),
-        ).fetchone()
+        used = 0
+        for row in conn.execute(
+            "SELECT platform_id, kind, target_id, used FROM usage WHERE period = ?",
+            (period,),
+        ):
+            scope = Scope(row["platform_id"], row["kind"], row["target_id"])
+            if not Store._is_global_whitelisted(config, scope):
+                used += int(row["used"])
+        reserved = 0
+        for row in conn.execute(
+            "SELECT platform_id, kind, target_id, units FROM reservations "
+            "WHERE period = ? AND bucket = 'chat' AND status = 'pending' "
+            "AND global_reserved = 1",
+            (period,),
+        ):
+            scope = Scope(row["platform_id"], row["kind"], row["target_id"])
+            if not Store._is_global_whitelisted(config, scope):
+                reserved += int(row["units"])
         total = int(config["global_daily_limit"])
-        used = counts["used"]
-        reserved = counts["reserved"]
         return {
             "used": used,
             "total": total,
@@ -609,11 +624,14 @@ class Store:
                 reason = "blacklist"
             elif total > 0 and snapshot["remaining"] < units:
                 reason = "exhausted"
+        # Effective zero-limit scopes are the global-quota whitelist: they skip
+        # the shared gate and are excluded from both global counters.
         if (
             reason is None
             and bucket == "chat"
             and not local_only
             and config["global_daily_limit"] > 0
+            and not self._is_global_whitelisted(config, scope)
         ):
             global_usage = self._global_usage_in_transaction(conn, config, period, reset_at)
             if global_usage["remaining"] < units:

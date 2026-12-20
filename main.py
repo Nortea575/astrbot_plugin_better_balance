@@ -38,7 +38,7 @@ def _render_template(template: object, values: dict) -> str:
     "astrbot_plugin_better_balance",
     "Xing",
     "每日聊天配额与模型供应商余额管理插件",
-    "1.2.2",
+    "1.2.3",
 )
 class BetterBalancePlugin(Star):
     """Manage chat quotas and query provider balances without an LLM call."""
