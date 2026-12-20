@@ -40,6 +40,7 @@ _CUSTOM_KINDS = {"custom_openai", "custom_anthropic", "custom"}
 _SUPPORTED_FIELDS = ("余额", "币种", "赠送余额", "充值余额", "代金券余额", "现金余额")
 _SENSITIVE_INPUTS = {"api_key", "access_key_secret"}
 _MAGPIE_SOURCE_GROUP = "magpie-local"
+_MAGPIE_SERVICE_BASE = "http://magpie:3425/v1"
 _MAGPIE_BEIJING = timezone(timedelta(hours=8))
 _MAGPIE_INVALID_MESSAGE = "Magpie 未返回可识别的额度数据。"
 _MAGPIE_INVALID_PORT_MESSAGE = "Magpie 本机端口必须是 1–65535 的整数。"
@@ -262,7 +263,7 @@ _CATALOG = [
             _input(
                 "port",
                 "本机端口",
-                hint="仅连接本机回环地址的 Magpie gateway，默认 3425；只读取已有缓存，无需 API Key。",
+                hint="默认 3425。绑定容器内 Magpie 时自动使用供应商的网关密钥，其他端口只连接本机。",
             ),
         ],
         "template_variables": ["别名", "明细"],
@@ -1021,8 +1022,10 @@ class BalanceService:
             provider_config = getattr(provider, "provider_config", {})
             if not isinstance(provider_config, Mapping):
                 provider_config = {}
-            provider_source_id = _text(provider_config.get("provider_source_id"))
             raw_instance = raw_providers.get(provider_id, {})
+            provider_source_id = _text(provider_config.get("provider_source_id")) or _text(
+                raw_instance.get("provider_source_id")
+            )
             raw_source = raw_sources.get(provider_source_id, {})
             effective_base = _text(provider_config.get("api_base"))
             # Raw instance key presence tells us whether account settings override the source.
@@ -1073,7 +1076,11 @@ class BalanceService:
                 note = "Provider 未配置单一 API Key；请检查余额查询凭证。"
 
             if kind == "magpie":
-                source_group = _MAGPIE_SOURCE_GROUP
+                source_group = (
+                    f"magpie-service:{provider_source_id or provider_id}"
+                    if self._is_magpie_service(effective_base)
+                    else _MAGPIE_SOURCE_GROUP
+                )
             else:
                 source_group = provider_source_id if can_merge_source else provider_id
             candidates.append(
@@ -1153,7 +1160,7 @@ class BalanceService:
                 # Shared source credential resolution uses the first stable member ID.
                 credential_ref = provider_ids[0]
             if kind in {"aliyun", "volcengine", "magpie"}:
-                # Cloud accounts and Magpie do not use the model-provider credentials.
+                # Magpie service keys stay in the provider source, never in scan records.
                 credential_ref = ""
             result.append(
                 {
@@ -1210,9 +1217,15 @@ class BalanceService:
             return ""
 
     @staticmethod
+    def _is_magpie_service(url: object) -> bool:
+        return _text(url) in (_MAGPIE_SERVICE_BASE, _MAGPIE_SERVICE_BASE + "/")
+
+    @staticmethod
     def _is_magpie_base(url: str) -> bool:
         if not isinstance(url, str):
             return False
+        if BalanceService._is_magpie_service(url):
+            return True
         value = url.strip()
         if not value or "?" in value or "#" in value:
             return False
@@ -1493,15 +1506,72 @@ class BalanceService:
                 return provider
         return None
 
+    def _magpie_service_key(self, record: Mapping) -> str:
+        """Resolve only an AstrBot source key for the fixed Compose endpoint."""
+        providers, sources = self._raw_provider_config(self._context_config())
+        bindings = record["provider_ids"]
+        selected = set()
+        if not bindings:
+            # An unbound legacy entry may inherit exactly one unambiguous gateway.
+            for source_id, source in sources.items():
+                base = source.get("api_base")
+                if self._is_magpie_service(base):
+                    selected.add(source_id)
+                elif self._is_magpie_base(base):
+                    return ""
+        for provider_id in bindings:
+            raw = providers.get(provider_id, {})
+            live = getattr(self._find_provider(provider_id), "provider_config", None)
+            live = live if isinstance(live, Mapping) else {}
+            source_id = _text(raw.get("provider_source_id"))
+            live_id = _text(live.get("provider_source_id"))
+            source = sources.get(source_id or live_id, {})
+            bases = [_text(item.get("api_base")) for item in (source, raw, live)]
+            if not any(map(self._is_magpie_service, bases)):
+                continue
+            if (
+                not self._is_magpie_service(bases[0])
+                or any(base and not self._is_magpie_service(base) for base in bases[1:])
+                or (source_id and live_id and source_id != live_id)
+            ):
+                raise BalanceQueryError(
+                    "needs_configuration", "Magpie 供应商来源或接口地址不一致，请检查绑定。"
+                )
+            selected.add(source_id or live_id)
+        if not selected:
+            return ""
+        if len(selected) != 1:
+            raise BalanceQueryError(
+                "needs_configuration", "请为这条余额记录绑定同一 Magpie 来源的模型。"
+            )
+        keys = sources[selected.pop()].get("key")
+        if isinstance(keys, str):
+            keys = [keys]
+        values = [_text(k) for k in keys if _text(k)] if isinstance(keys, list) else []
+        if len(values) != 1 or not re.fullmatch(r"[!-~]+", values[0]):
+            raise BalanceQueryError(
+                "needs_configuration", "请在 AstrBot 的 Magpie 来源中配置一个有效的网关密钥。"
+            )
+        return values[0]
+
     async def _query_magpie(self, record: dict) -> list[dict]:
         port = _magpie_port(record["settings"])
-        url = f"http://127.0.0.1:{port}/v1/magpie/quotas?kept=1&holds=0"
+        key = self._magpie_service_key(record) if port == 3425 else ""
+        base = _MAGPIE_SERVICE_BASE if key else f"http://127.0.0.1:{port}/v1"
+        url = f"{base}/magpie/quotas?kept=1&holds=0"
+        options = {"headers": {"Authorization": f"Bearer {key}"}} if key else {}
         try:
-            payload = await self._http_json("GET", url, allow_redirects=False)
+            payload = await self._http_json("GET", url, allow_redirects=False, **options)
             detail = _magpie_report(payload)
+            if key and key in detail:
+                raise _magpie_invalid()
         except asyncio.TimeoutError:
             raise
         except BalanceQueryError as error:
+            if key and error.code == "authentication":
+                raise BalanceQueryError(
+                    error.code, "Magpie 拒绝读取额度，请检查对应供应商的网关密钥和权限。"
+                ) from None
             message = _MAGPIE_ERROR_MESSAGES.get(
                 error.code,
                 "本机 Magpie 返回异常状态，无法读取额度，请检查 Magpie 状态或版本。",

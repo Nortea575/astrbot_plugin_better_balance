@@ -445,7 +445,7 @@
     "description": "余额查询供应商记录",
     "type": "template_list",
     "default": [],
-    "hint": "NewAPI 可填写网关地址和 API Key；自定义兼容服务必须填写真实余额 URL。Magpie 仅连接本机回环 gateway 读取已有额度缓存，无需 Key。扫描只识别本地 AstrBot 供应商信息，不发起余额请求。",
+    "hint": "NewAPI 可填写网关地址和 API Key。自定义兼容服务必须填写真实余额 URL。Magpie 支持本机和 Docker 服务。扫描仅读取 AstrBot 供应商信息，不发起余额请求。",
     "templates": {
       "deepseek": {
         "name": "DeepSeek",
@@ -1617,7 +1617,7 @@
       },
       "magpie": {
         "name": "Magpie",
-        "hint": "读取本机 Magpie gateway 的已有额度缓存，不调用模型、不使用 API Key。",
+        "hint": "读取 Magpie 的额度缓存。容器地址 http://magpie:3425/v1 使用 AstrBot 对应来源的网关密钥，本机回环地址不发送密钥。",
         "display_item": "alias",
         "hide_hint_in_list": true,
         "items": {
@@ -1643,17 +1643,17 @@
             "description": "绑定的 AstrBot 供应商 ID",
             "type": "list",
             "default": [],
-            "hint": "可多选供应商；绑定仅按 ID 保存，不读取或显示供应商密钥。"
+            "hint": "选择同一 Magpie 来源的供应商 ID。只保存 ID，查询时从来源读取网关密钥。"
           },
           "credential_ref": {
             "description": "单 Key 凭证引用",
             "type": "string",
             "default": "",
             "invisible": true,
-            "hint": "Magpie 无需凭证，保持为空。"
+            "hint": "此项保持为空。容器部署使用 AstrBot 供应商来源中的网关密钥。"
           },
           "settings": {
-            "description": "Magpie 本机设置",
+            "description": "Magpie 设置",
             "type": "object",
             "default": {
               "port": "3425"
@@ -1663,7 +1663,7 @@
                 "description": "本机端口",
                 "type": "string",
                 "default": "3425",
-                "hint": "仅连接本机回环地址的 Magpie gateway，默认 3425；只读取已有缓存，无需 API Key。"
+                "hint": "默认 3425。绑定容器内 Magpie 时自动使用供应商的网关密钥，其他端口只连接本机。"
               }
             }
           },
